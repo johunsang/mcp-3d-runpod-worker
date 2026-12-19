@@ -56,6 +56,16 @@ RUN pip install --no-cache-dir --no-build-isolation --no-deps /app/TRELLIS.2/o-v
 # Upgrade triton to 3.2.0 (--no-deps) for FlexGEMM Autotuner 14-arg compatibility
 RUN pip install --no-cache-dir --no-deps triton==3.2.0
 
+# Install official pre-built flash-attn wheel matching base PyTorch 2.4 + CUDA 12 + Python 3.11 (2x faster inference)
+RUN ABI=$(python3 -c "import torch; print('TRUE' if torch._C._GLIBCXX_USE_CXX11_ABI else 'FALSE')") \
+    && echo "[build] Installing flash_attn for cxx11abi=${ABI}" \
+    && pip install --no-cache-dir --no-deps \
+       "https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.post1/flash_attn-2.7.4.post1%2Bcu12torch2.4cxx11abi${ABI}-cp311-cp311-linux_x86_64.whl" \
+    && python3 -c "import flash_attn; print('[build] flash_attn OK:', flash_attn.__version__)"
+
+ENV ATTN_BACKEND=flash_attn \
+    SPARSE_ATTN_BACKEND=flash_attn
+
 # Verify all TRELLIS.2 packages & compiled CUDA extensions are installed (CPU-safe check; triton driver activates on GPU)
 RUN python -c "import sys, importlib.util; sys.path.insert(0,'/app/TRELLIS.2'); mods=['torch','triton','o_voxel','cumesh','flex_gemm','nvdiffrast','nvdiffrec_render','trellis2']; missing=[m for m in mods if importlib.util.find_spec(m) is None]; assert not missing, f'Missing: {missing}'; print('[build] All TRELLIS.2 + CUDA extensions verified:', mods)"
 
