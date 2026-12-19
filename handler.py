@@ -95,8 +95,9 @@ def handler(job):
     job_id = inp.get("job_id") or job.get("id", f"job-{int(t0)}")
     formats = inp.get("formats", ["glb", "stl"])
     texture_size = int(inp.get("texture_size", 1024))
-    fast_mode = texture_size <= 1024
-    decimation_target = int(inp.get("decimation_target", 60000 if fast_mode else 200000))
+    default_faces = 40000 if texture_size <= 512 else (80000 if texture_size <= 1024 else 200000)
+    decimation_target = int(inp.get("decimation_target", default_faces))
+    use_remesh = texture_size >= 2048
     seed = int(inp.get("seed", 42))
 
     image = load_image(image_url)
@@ -119,7 +120,7 @@ def handler(job):
             aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
             decimation_target=decimation_target,
             texture_size=texture_size,
-            remesh=not fast_mode,
+            remesh=use_remesh,
         )
         glb.export(glb_path)
 
