@@ -44,7 +44,7 @@ jobs:
           context: .
           push: true
           tags: |
-            ghcr.io/${{ github.repository }}:latest
-            ghcr.io/${{ github.repository }}:${{ github.sha }}
+            ghcr.io/johunsang/mesh100-3d-worker:latest
+            ghcr.io/johunsang/mesh100-3d-worker:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
