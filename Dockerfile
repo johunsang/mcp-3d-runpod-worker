@@ -56,8 +56,8 @@ RUN pip install --no-cache-dir --no-build-isolation --no-deps /app/TRELLIS.2/o-v
 # Upgrade triton to 3.2.0 (--no-deps) for FlexGEMM Autotuner 14-arg compatibility
 RUN pip install --no-cache-dir --no-deps triton==3.2.0
 
-# Verify all TRELLIS.2 imports succeed at build time
-RUN python -c "import sys; sys.path.insert(0,'/app/TRELLIS.2'); import torch, o_voxel, cumesh, flex_gemm, nvdiffrast; from trellis2.pipelines import Trellis2ImageTo3DPipeline; print('[build] TRELLIS.2 + all CUDA extensions OK')"
+# Verify all TRELLIS.2 packages & compiled CUDA extensions are installed (CPU-safe check; triton driver activates on GPU)
+RUN python -c "import sys, importlib.util; sys.path.insert(0,'/app/TRELLIS.2'); mods=['torch','triton','o_voxel','cumesh','flex_gemm','nvdiffrast','nvdiffrec_render','trellis2']; missing=[m for m in mods if importlib.util.find_spec(m) is None]; assert not missing, f'Missing: {missing}'; print('[build] All TRELLIS.2 + CUDA extensions verified:', mods)"
 
 COPY handler.py /app/handler.py
 
