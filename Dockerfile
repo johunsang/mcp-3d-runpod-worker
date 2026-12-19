@@ -64,4 +64,6 @@ COPY handler.py /app/handler.py
 # Verify runtime python & handler imports at build time (fast cached layer)
 RUN which python3 && python3 --version && python3 -c "import runpod, boto3, requests, torch, trimesh, scipy, pygltflib; print('[build] handler deps OK')"
 
-CMD ["/bin/bash", "-c", "echo '[MESH100] booting py='$(which python3) && exec python3 -u /app/handler.py"]
+# Clear NVIDIA entrypoint so RunPod runs python3 directly as PID 1 (prevents entrypoint exit code 127)
+ENTRYPOINT []
+CMD ["/usr/bin/python3", "-u", "/app/handler.py"]
