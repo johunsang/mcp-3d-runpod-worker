@@ -4,7 +4,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     TORCH_CUDA_ARCH_LIST="8.6;8.9" \
-    MAX_JOBS=4 \
+    MAX_JOBS=8 \
     ATTN_BACKEND=sdpa \
     SPCONV_ALGO=native
 
@@ -15,12 +15,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Pin PyTorch 2.6.0 + CUDA 12.4 (matches container CUDA 12.4.1 & official TRELLIS.2 setup.sh)
-# and lock it via constraints file so no downstream pip package can upgrade torch to cu132
-RUN pip install --no-cache-dir \
-    torch==2.6.0+cu124 torchvision==0.21.0+cu124 \
-    --index-url https://download.pytorch.org/whl/cu124 \
-    && printf "torch==2.6.0+cu124\ntorchvision==0.21.0+cu124\n" > /tmp/torch-constraints.txt
+# Freeze the base image's PyTorch 2.4.0+cu124 & CUDA 12.4 libs so pip never upgrades torch to cu132
+# (saves ~2.5 min vs reinstalling torch 2.6 while staying 100% matched to container CUDA 12.4.1)
+RUN pip freeze | grep -iE '^(torch|torchvision|torchaudio|nvidia-|triton)==' > /tmp/torch-constraints.txt \
+    && cat /tmp/torch-constraints.txt
 
 # Core RunPod + TRELLIS.2 Python deps + lossless debris filter (scipy, pygltflib)
 RUN pip install --no-cache-dir \
@@ -29,7 +27,7 @@ RUN pip install --no-cache-dir \
     runpod boto3 requests pillow numpy scipy trimesh pygltflib \
     rembg onnxruntime-gpu huggingface_hub hf_transfer \
     imageio imageio-ffmpeg tqdm easydict opencv-python-headless plyfile \
-    einops timm "transformers>=4.46,<5" diffusers accelerate safetensors kornia \
+    einops timm "transformers>=4.46,<5" diffusers accelerate safetensors "kornia<0.8.1" \
     xatlas lpips zstandard pandas \
     git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8 \
     && python -c "import torch; print('PyTorch:', torch.__version__, 'CUDA:', torch.version.cuda); assert torch.version.cuda == '12.4'"
