@@ -13,11 +13,66 @@ import sys
 import time
 import tempfile
 import boto3
+import numpy as np
 import requests
 import runpod
 import torch
 import trimesh
 from PIL import Image
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
+
+
+def remove_floating_debris(glb_path: str, min_ratio: float = 0.03) -> None:
+    """Losslessly remove tiny disconnected floating mesh fragments ('찌꺼기') in-place while preserving 100% of PBR UVs/textures."""
+    try:
+        from pygltflib import GLTF2
+        gltf = GLTF2().load(glb_path)
+        blob = bytearray(gltf.binary_blob())
+        changed = False
+        for mesh in gltf.meshes:
+            for prim in mesh.primitives:
+                if prim.indices is None or prim.attributes.POSITION is None:
+                    continue
+                pos_acc = gltf.accessors[prim.attributes.POSITION]
+                pos_bv = gltf.bufferViews[pos_acc.bufferView]
+                pos_off = (pos_bv.byteOffset or 0) + (pos_acc.byteOffset or 0)
+                verts = np.frombuffer(blob, dtype=np.float32, count=pos_acc.count * 3, offset=pos_off).reshape(-1, 3)
+
+                idx_acc = gltf.accessors[prim.indices]
+                idx_bv = gltf.bufferViews[idx_acc.bufferView]
+                idx_off = (idx_bv.byteOffset or 0) + (idx_acc.byteOffset or 0)
+                dt = np.uint32 if idx_acc.componentType == 5125 else np.uint16
+                indices = np.frombuffer(blob, dtype=dt, count=idx_acc.count, offset=idx_off).reshape(-1, 3)
+                if len(indices) < 1000:
+                    continue
+
+                quant = np.round(verts * 10000).astype(np.int64)
+                _, inv = np.unique(quant, axis=0, return_inverse=True)
+                f = inv[indices]
+                edges = np.vstack([
+                    np.stack([f[:, 0], f[:, 1]], axis=1),
+                    np.stack([f[:, 1], f[:, 2]], axis=1),
+                    np.stack([f[:, 2], f[:, 0]], axis=1),
+                ])
+                n_u = int(inv.max()) + 1
+                adj = csr_matrix((np.ones(len(edges)), (edges[:, 0], edges[:, 1])), shape=(n_u, n_u))
+                _, labels = connected_components(adj, directed=False)
+                face_comp = labels[f[:, 0]]
+                counts = np.bincount(face_comp)
+                min_faces = max(300, int(len(indices) * min_ratio))
+                keep = np.isin(face_comp, np.where(counts >= min_faces)[0])
+                if keep.any() and (~keep).sum() > 0:
+                    new_idx = indices[keep].astype(dt).reshape(-1)
+                    new_bytes = new_idx.tobytes()
+                    blob[idx_off : idx_off + len(new_bytes)] = new_bytes
+                    idx_acc.count = int(len(new_idx))
+                    changed = True
+        if changed:
+            gltf.set_binary_blob(bytes(blob))
+            gltf.save(glb_path)
+    except Exception as e:
+        print(f"Debris cleanup skipped: {e}")
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
@@ -123,6 +178,7 @@ def handler(job):
             remesh=use_remesh,
         )
         glb.export(glb_path)
+        remove_floating_debris(glb_path)
 
         if "glb" in formats:
             results["glb_url"] = upload_to_r2(glb_path, f"outputs/{job_id}.glb", "model/gltf-binary")
