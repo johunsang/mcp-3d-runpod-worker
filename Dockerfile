@@ -15,11 +15,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Install official TRELLIS.2 PyTorch 2.6.0+cu124 (includes triton 3.2.0 required by FlexGEMM)
-# and lock it via constraints file so downstream pip packages cannot upgrade torch to cu132
-RUN pip install --no-cache-dir \
-    torch==2.6.0+cu124 torchvision==0.21.0+cu124 \
-    --index-url https://download.pytorch.org/whl/cu124 \
+# Upgrade only triton to 3.2.0 (150MB, required by FlexGEMM Autotuner) while keeping base PyTorch 2.4.1+cu124
+# and lock torch/nvidia/triton via constraints file so downstream pip packages cannot upgrade torch to cu132
+RUN pip install --no-cache-dir triton==3.2.0 \
     && pip freeze | grep -iE '^(torch|torchvision|torchaudio|nvidia-|triton)==' > /tmp/torch-constraints.txt \
     && cat /tmp/torch-constraints.txt
 
