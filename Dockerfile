@@ -33,4 +33,5 @@ RUN pip install imageio imageio-ffmpeg easydict opencv-python-headless plyfile u
 COPY handler.py /app/handler.py
 
 WORKDIR /app
-CMD ["python", "-u", "/app/handler.py"]
+ENTRYPOINT []
+CMD ["/usr/bin/python3", "-u", "/app/handler.py"]
