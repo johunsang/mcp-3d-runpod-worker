@@ -15,9 +15,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Freeze the base image's PyTorch 2.4.0+cu124 & CUDA 12.4 libs so pip never upgrades torch to cu132
-# (saves ~2.5 min vs reinstalling torch 2.6 while staying 100% matched to container CUDA 12.4.1)
-RUN pip freeze | grep -iE '^(torch|torchvision|torchaudio|nvidia-|triton)==' > /tmp/torch-constraints.txt \
+# Install official TRELLIS.2 PyTorch 2.6.0+cu124 (includes triton 3.2.0 required by FlexGEMM)
+# and lock it via constraints file so downstream pip packages cannot upgrade torch to cu132
+RUN pip install --no-cache-dir \
+    torch==2.6.0+cu124 torchvision==0.21.0+cu124 \
+    --index-url https://download.pytorch.org/whl/cu124 \
+    && pip freeze | grep -iE '^(torch|torchvision|torchaudio|nvidia-|triton)==' > /tmp/torch-constraints.txt \
     && cat /tmp/torch-constraints.txt
 
 # Core RunPod + TRELLIS.2 Python deps + lossless debris filter (scipy, pygltflib)
