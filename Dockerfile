@@ -61,4 +61,7 @@ RUN python -c "import sys, importlib.util; sys.path.insert(0,'/app/TRELLIS.2'); 
 
 COPY handler.py /app/handler.py
 
-CMD ["python", "-u", "handler.py"]
+# Verify runtime python & handler imports at build time (fast cached layer)
+RUN which python3 && python3 --version && python3 -c "import runpod, boto3, requests, torch, trimesh, scipy, pygltflib; print('[build] handler deps OK')"
+
+CMD ["/bin/bash", "-c", "echo '[MESH100] booting py='$(which python3) && exec python3 -u /app/handler.py"]
