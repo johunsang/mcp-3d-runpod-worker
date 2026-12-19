@@ -198,11 +198,12 @@ def handler(job):
     }
 
 
-# Pre-warm model at container startup for instant FlashBoot handling
-if os.environ.get("PRELOAD_MODEL", "1") == "1":
+# Start RunPod SDK immediately (lazy-load model on first job so startup never blocks queue pickup)
+print("[MESH100] Worker booting and registering with RunPod queue...", flush=True)
+if os.environ.get("PRELOAD_MODEL", "0") == "1":
     try:
         get_pipeline()
     except Exception as e:
-        print(f"Preload skipped (will lazy-load on first request): {e}")
+        print(f"Preload skipped (will lazy-load on first request): {e}", flush=True)
 
 runpod.serverless.start({"handler": handler})
