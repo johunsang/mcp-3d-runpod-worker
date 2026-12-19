@@ -4,7 +4,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     TORCH_CUDA_ARCH_LIST="8.6+PTX" \
-    MAX_JOBS=4 \
+    MAX_JOBS=2 \
     ATTN_BACKEND=sdpa \
     SPCONV_ALGO=native
 
