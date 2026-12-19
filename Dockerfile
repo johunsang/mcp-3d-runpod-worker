@@ -3,7 +3,7 @@ FROM runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    TORCH_CUDA_ARCH_LIST="8.6;8.9" \
+    TORCH_CUDA_ARCH_LIST="8.6+PTX" \
     MAX_JOBS=8 \
     ATTN_BACKEND=sdpa \
     SPCONV_ALGO=native
