@@ -4,7 +4,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     TORCH_CUDA_ARCH_LIST="8.6;8.9" \
-    MAX_JOBS=8 \
+    MAX_JOBS=4 \
     ATTN_BACKEND=sdpa \
     SPCONV_ALGO=native
 
@@ -37,24 +37,24 @@ RUN pip install --no-cache-dir \
 # Clone Microsoft TRELLIS.2 (MIT License — 100% commercial-safe worldwide)
 RUN git clone --depth 1 --recurse-submodules https://github.com/microsoft/TRELLIS.2.git /app/TRELLIS.2
 
-# Compile official TRELLIS.2 CUDA extensions (cached per layer for fast rebuilds)
+# Compile official TRELLIS.2 CUDA extensions (--no-deps prevents o-voxel from recompiling CuMesh twice)
 RUN git clone --depth 1 -b v0.4.0 https://github.com/NVlabs/nvdiffrast.git /tmp/nvdiffrast \
-    && pip install --no-cache-dir --no-build-isolation /tmp/nvdiffrast \
+    && pip install --no-cache-dir --no-build-isolation --no-deps /tmp/nvdiffrast \
     && rm -rf /tmp/nvdiffrast
 
 RUN git clone --depth 1 -b renderutils https://github.com/JeffreyXiang/nvdiffrec.git /tmp/nvdiffrec \
-    && pip install --no-cache-dir --no-build-isolation /tmp/nvdiffrec \
+    && pip install --no-cache-dir --no-build-isolation --no-deps /tmp/nvdiffrec \
     && rm -rf /tmp/nvdiffrec
 
 RUN git clone --depth 1 --recursive https://github.com/JeffreyXiang/CuMesh.git /tmp/CuMesh \
-    && pip install --no-cache-dir --no-build-isolation /tmp/CuMesh \
+    && pip install --no-cache-dir --no-build-isolation --no-deps /tmp/CuMesh \
     && rm -rf /tmp/CuMesh
 
 RUN git clone --depth 1 --recursive https://github.com/JeffreyXiang/FlexGEMM.git /tmp/FlexGEMM \
-    && pip install --no-cache-dir --no-build-isolation /tmp/FlexGEMM \
+    && pip install --no-cache-dir --no-build-isolation --no-deps /tmp/FlexGEMM \
     && rm -rf /tmp/FlexGEMM
 
-RUN pip install --no-cache-dir --no-build-isolation /app/TRELLIS.2/o-voxel
+RUN pip install --no-cache-dir --no-build-isolation --no-deps /app/TRELLIS.2/o-voxel
 
 # Verify all TRELLIS.2 imports succeed at build time
 RUN python -c "import sys; sys.path.insert(0,'/app/TRELLIS.2'); import torch, o_voxel, cumesh, flex_gemm, nvdiffrast; from trellis2.pipelines import Trellis2ImageTo3DPipeline; print('[build] TRELLIS.2 + all CUDA extensions OK')"
