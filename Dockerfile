@@ -9,36 +9,52 @@ ENV DEBIAN_FRONTEND=noninteractive \
     SPCONV_ALGO=native
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    git curl wget build-essential ninja-build \
+    git curl wget build-essential cmake ninja-build libeigen3-dev \
     libjpeg-dev libgl1 libglib2.0-0 libegl1-mesa libgles2-mesa \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
+# Pin PyTorch 2.6.0 + CUDA 12.4 (matches container CUDA 12.4.1 & official TRELLIS.2 setup.sh)
+# and lock it via constraints file so no downstream pip package can upgrade torch to cu132
+RUN pip install --no-cache-dir \
+    torch==2.6.0+cu124 torchvision==0.21.0+cu124 \
+    --index-url https://download.pytorch.org/whl/cu124 \
+    && printf "torch==2.6.0+cu124\ntorchvision==0.21.0+cu124\n" > /tmp/torch-constraints.txt
+
 # Core RunPod + TRELLIS.2 Python deps + lossless debris filter (scipy, pygltflib)
 RUN pip install --no-cache-dir \
+    --extra-index-url https://download.pytorch.org/whl/cu124 \
+    -c /tmp/torch-constraints.txt \
     runpod boto3 requests pillow numpy scipy trimesh pygltflib \
     rembg onnxruntime-gpu huggingface_hub hf_transfer \
     imageio imageio-ffmpeg tqdm easydict opencv-python-headless plyfile \
-    einops timm transformers diffusers accelerate safetensors kornia \
+    einops timm "transformers>=4.46,<5" diffusers accelerate safetensors kornia \
     xatlas lpips zstandard pandas \
-    git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8
+    git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8 \
+    && python -c "import torch; print('PyTorch:', torch.__version__, 'CUDA:', torch.version.cuda); assert torch.version.cuda == '12.4'"
 
 # Clone Microsoft TRELLIS.2 (MIT License — 100% commercial-safe worldwide)
 RUN git clone --depth 1 --recurse-submodules https://github.com/microsoft/TRELLIS.2.git /app/TRELLIS.2
 
-# Compile official TRELLIS.2 CUDA extensions for Ampere/Ada (8.6;8.9 = RTX 4090 / A5000 / L40S / A6000)
-RUN mkdir -p /tmp/ext \
-    && git clone --depth 1 -b v0.4.0 https://github.com/NVlabs/nvdiffrast.git /tmp/ext/nvdiffrast \
-    && pip install --no-cache-dir --no-build-isolation /tmp/ext/nvdiffrast \
-    && git clone --depth 1 -b renderutils https://github.com/JeffreyXiang/nvdiffrec.git /tmp/ext/nvdiffrec \
-    && pip install --no-cache-dir --no-build-isolation /tmp/ext/nvdiffrec \
-    && git clone --depth 1 --recursive https://github.com/JeffreyXiang/CuMesh.git /tmp/ext/CuMesh \
-    && pip install --no-cache-dir --no-build-isolation /tmp/ext/CuMesh \
-    && git clone --depth 1 --recursive https://github.com/JeffreyXiang/FlexGEMM.git /tmp/ext/FlexGEMM \
-    && pip install --no-cache-dir --no-build-isolation /tmp/ext/FlexGEMM \
-    && pip install --no-cache-dir --no-build-isolation /app/TRELLIS.2/o-voxel \
-    && rm -rf /tmp/ext
+# Compile official TRELLIS.2 CUDA extensions (cached per layer for fast rebuilds)
+RUN git clone --depth 1 -b v0.4.0 https://github.com/NVlabs/nvdiffrast.git /tmp/nvdiffrast \
+    && pip install --no-cache-dir --no-build-isolation /tmp/nvdiffrast \
+    && rm -rf /tmp/nvdiffrast
+
+RUN git clone --depth 1 -b renderutils https://github.com/JeffreyXiang/nvdiffrec.git /tmp/nvdiffrec \
+    && pip install --no-cache-dir --no-build-isolation /tmp/nvdiffrec \
+    && rm -rf /tmp/nvdiffrec
+
+RUN git clone --depth 1 --recursive https://github.com/JeffreyXiang/CuMesh.git /tmp/CuMesh \
+    && pip install --no-cache-dir --no-build-isolation /tmp/CuMesh \
+    && rm -rf /tmp/CuMesh
+
+RUN git clone --depth 1 --recursive https://github.com/JeffreyXiang/FlexGEMM.git /tmp/FlexGEMM \
+    && pip install --no-cache-dir --no-build-isolation /tmp/FlexGEMM \
+    && rm -rf /tmp/FlexGEMM
+
+RUN pip install --no-cache-dir --no-build-isolation /app/TRELLIS.2/o-voxel
 
 # Verify all TRELLIS.2 imports succeed at build time
 RUN python -c "import sys; sys.path.insert(0,'/app/TRELLIS.2'); import torch, o_voxel, cumesh, flex_gemm, nvdiffrast; from trellis2.pipelines import Trellis2ImageTo3DPipeline; print('[build] TRELLIS.2 + all CUDA extensions OK')"
