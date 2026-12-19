@@ -1,10 +1,10 @@
-FROM nvidia/cuda:12.4.1-cudnn-devel-ubuntu22.04
+FROM nvidia/cuda:12.8.1-cudnn-devel-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     HF_HOME=/runpod-volume/hf_cache \
-    ATTN_BACKEND=flash-attn \
+    ATTN_BACKEND=sdpa \
     SPCONV_ALGO=native
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -16,20 +16,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN python -m pip install --upgrade pip setuptools wheel
 
-# PyTorch 2.5.1 + CUDA 12.4
-RUN pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124
+# PyTorch + CUDA 12.8 (supports RTX PRO 6000 Blackwell + L40S + H100 + A6000)
+RUN pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 
-# RunPod SDK + Cloudflare R2 (S3-compatible) + 3D post-processing
-RUN pip install runpod boto3 requests pillow trimesh pygltflib rembg onnxruntime-gpu
+# RunPod SDK + Cloudflare R2 + 3D post-processing + lossless debris filter (scipy, pygltflib)
+RUN pip install runpod boto3 requests pillow numpy scipy trimesh pygltflib rembg onnxruntime-gpu huggingface_hub hf_transfer
 
 # Clone Microsoft TRELLIS.2 (MIT License — 100% commercial-safe worldwide)
 WORKDIR /app
 RUN git clone --recurse-submodules https://github.com/microsoft/TRELLIS.2.git /app/TRELLIS.2
 WORKDIR /app/TRELLIS.2
 
-# Install TRELLIS.2 core dependencies & CUDA extensions
-RUN pip install -r requirements.txt || true
-RUN pip install huggingface_hub hf_transfer
+# Install TRELLIS.2 core Python dependencies
+RUN pip install imageio imageio-ffmpeg easydict opencv-python-headless plyfile utils3d einops timm transformers diffusers accelerate safetensors kornia xatlas open3d || true
 
 COPY handler.py /app/handler.py
 
