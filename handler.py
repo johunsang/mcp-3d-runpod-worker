@@ -87,6 +87,27 @@ _S3_CLIENT = None
 def get_pipeline():
     global _PIPELINE
     if _PIPELINE is None:
+        from transformers import AutoModelForImageSegmentation
+        try:
+            from transformers import DINOv3ViTModel
+            _orig_dino = DINOv3ViTModel.from_pretrained.__func__
+            @classmethod
+            def _patched_dino(cls, name, *args, **kwargs):
+                if name == "facebook/dinov3-vitl16-pretrain-lvd1689m" and not os.environ.get("HF_TOKEN"):
+                    name = "camenduru/dinov3-vitl16-pretrain-lvd1689m"
+                return _orig_dino(cls, name, *args, **kwargs)
+            DINOv3ViTModel.from_pretrained = _patched_dino
+        except Exception as e:
+            print(f"[MESH100] DINOv3 patch note: {e}", flush=True)
+
+        _orig_seg = AutoModelForImageSegmentation.from_pretrained.__func__
+        @classmethod
+        def _patched_seg(cls, name, *args, **kwargs):
+            if name == "briaai/RMBG-2.0":
+                name = "ZhengPeng7/BiRefNet"
+            return _orig_seg(cls, name, *args, **kwargs)
+        AutoModelForImageSegmentation.from_pretrained = _patched_seg
+
         from trellis2.pipelines import Trellis2ImageTo3DPipeline
 
         model_id = os.environ.get("TRELLIS_MODEL_ID", "microsoft/TRELLIS.2-4B")
