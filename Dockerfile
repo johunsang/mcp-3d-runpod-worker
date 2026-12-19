@@ -15,10 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Upgrade only triton to 3.2.0 (150MB, required by FlexGEMM Autotuner) while keeping base PyTorch 2.4.1+cu124
-# and lock torch/nvidia/triton via constraints file so downstream pip packages cannot upgrade torch to cu132
-RUN pip install --no-cache-dir triton==3.2.0 \
-    && pip freeze | grep -iE '^(torch|torchvision|torchaudio|nvidia-|triton)==' > /tmp/torch-constraints.txt \
+# Freeze base PyTorch 2.4.1+cu124 & CUDA 12.4 libs so downstream pip packages cannot upgrade torch to cu132
+RUN pip freeze | grep -iE '^(torch|torchvision|torchaudio|nvidia-|triton)==' > /tmp/torch-constraints.txt \
     && cat /tmp/torch-constraints.txt
 
 # Core RunPod + TRELLIS.2 Python deps + lossless debris filter (scipy, pygltflib)
@@ -54,6 +52,9 @@ RUN git clone --depth 1 --recursive https://github.com/JeffreyXiang/FlexGEMM.git
     && rm -rf /tmp/FlexGEMM
 
 RUN pip install --no-cache-dir --no-build-isolation --no-deps /app/TRELLIS.2/o-voxel
+
+# Upgrade triton to 3.2.0 (--no-deps) for FlexGEMM Autotuner 14-arg compatibility
+RUN pip install --no-cache-dir --no-deps triton==3.2.0
 
 # Verify all TRELLIS.2 imports succeed at build time
 RUN python -c "import sys; sys.path.insert(0,'/app/TRELLIS.2'); import torch, o_voxel, cumesh, flex_gemm, nvdiffrast; from trellis2.pipelines import Trellis2ImageTo3DPipeline; print('[build] TRELLIS.2 + all CUDA extensions OK')"
