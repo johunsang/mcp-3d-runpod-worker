@@ -12,6 +12,7 @@ import os
 import sys
 import time
 import tempfile
+from contextlib import contextmanager
 import boto3
 import numpy as np
 import requests
@@ -151,21 +152,133 @@ def upload_to_r2(local_path: str, key: str, content_type: str) -> str:
     return f"{public_base}/{key}"
 
 
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_IMAGE_DIM = 4096
+INFER_MAX_SIDE = 2048
+Image.MAX_IMAGE_PIXELS = 16_777_216
+
+
+def _validate_and_normalize_image(raw_bytes: bytes) -> Image.Image:
+    if len(raw_bytes) > MAX_IMAGE_BYTES:
+        raise ValueError("Image exceeds 5MB limit")
+    img = Image.open(io.BytesIO(raw_bytes))
+    w, h = img.size
+    if w < 64 or h < 64:
+        raise ValueError(f"Image too small ({w}x{h}); minimum 64x64")
+    if w > MAX_IMAGE_DIM or h > MAX_IMAGE_DIM or (w * h) > Image.MAX_IMAGE_PIXELS:
+        raise ValueError(f"Image exceeds max dimensions ({w}x{h}); maximum 4096x4096 (16MP)")
+    img = img.convert("RGBA")
+    if max(w, h) > INFER_MAX_SIDE:
+        img.thumbnail((INFER_MAX_SIDE, INFER_MAX_SIDE), Image.Resampling.LANCZOS)
+    return img
+
+
 def load_image(image_url: str) -> Image.Image:
     if image_url.startswith("data:"):
         import base64
+        if len(image_url) > 7_100_000:
+            raise ValueError("Base64 image exceeds 5MB limit")
         _, b64 = image_url.split(",", 1)
-        return Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGBA")
-    resp = requests.get(image_url, timeout=20)
-    resp.raise_for_status()
-    return Image.open(io.BytesIO(resp.content)).convert("RGBA")
+        raw = base64.b64decode(b64)
+        return _validate_and_normalize_image(raw)
+    with requests.get(image_url, timeout=15, stream=True) as resp:
+        resp.raise_for_status()
+        cl = int(resp.headers.get("Content-Length") or 0)
+        if cl > MAX_IMAGE_BYTES:
+            raise ValueError("Remote image exceeds 5MB limit")
+        buf = bytearray()
+        for chunk in resp.iter_content(chunk_size=65536):
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > MAX_IMAGE_BYTES:
+                raise ValueError("Remote image stream exceeds 5MB limit")
+    return _validate_and_normalize_image(bytes(buf))
+
+
+@contextmanager
+def inject_sampler_multi_image(pipe, sampler_name: str, num_images: int):
+    sampler = getattr(pipe, sampler_name)
+    old_fn = sampler._inference_model
+    counter = {"value": 0}
+
+    def _new_inference_model(self_sampler, model, x_t, t, cond, **kwargs):
+        idx = counter["value"] % num_images
+        counter["value"] += 1
+        return old_fn(model, x_t, t, cond=cond[idx : idx + 1], **kwargs)
+
+    sampler._inference_model = _new_inference_model.__get__(sampler, type(sampler))
+    try:
+        yield
+    finally:
+        sampler._inference_model = old_fn
+
+
+def run_pipeline_multiview(pipe, images: list, seed: int = 42):
+    pre_imgs = [pipe.preprocess_image(im) for im in images]
+    n = len(pre_imgs)
+    torch.manual_seed(seed)
+
+    c512 = torch.cat([pipe.get_cond([im], 512)["cond"] for im in pre_imgs], dim=0)
+    cond_512 = {"cond": c512, "neg_cond": torch.zeros_like(c512[:1])}
+    pipeline_type = pipe.default_pipeline_type
+    cond_1024 = None
+    if pipeline_type != "512":
+        c1024 = torch.cat([pipe.get_cond([im], 1024)["cond"] for im in pre_imgs], dim=0)
+        cond_1024 = {"cond": c1024, "neg_cond": torch.zeros_like(c1024[:1])}
+
+    ss_res = {"512": 32, "1024": 64, "1024_cascade": 32, "1536_cascade": 32}[pipeline_type]
+    with inject_sampler_multi_image(pipe, "sparse_structure_sampler", n):
+        coords = pipe.sample_sparse_structure(cond_512, ss_res, num_samples=1)
+
+    if pipeline_type == "512":
+        with inject_sampler_multi_image(pipe, "shape_slat_sampler", n):
+            shape_slat = pipe.sample_shape_slat(
+                cond_512, pipe.models["shape_slat_flow_model_512"], coords
+            )
+        tex_cond, tex_model, res = cond_512, pipe.models["tex_slat_flow_model_512"], 512
+    elif pipeline_type == "1024":
+        with inject_sampler_multi_image(pipe, "shape_slat_sampler", n):
+            shape_slat = pipe.sample_shape_slat(
+                cond_1024, pipe.models["shape_slat_flow_model_1024"], coords
+            )
+        tex_cond, tex_model, res = cond_1024, pipe.models["tex_slat_flow_model_1024"], 1024
+    else:
+        target_res = 1024 if pipeline_type == "1024_cascade" else 1536
+        with inject_sampler_multi_image(pipe, "shape_slat_sampler", n):
+            shape_slat, res = pipe.sample_shape_slat_cascade(
+                cond_512,
+                cond_1024,
+                pipe.models["shape_slat_flow_model_512"],
+                pipe.models["shape_slat_flow_model_1024"],
+                512,
+                target_res,
+                coords,
+            )
+        tex_cond, tex_model = cond_1024, pipe.models["tex_slat_flow_model_1024"]
+
+    with inject_sampler_multi_image(pipe, "tex_slat_sampler", n):
+        tex_slat = pipe.sample_tex_slat(tex_cond, tex_model, shape_slat)
+
+    torch.cuda.empty_cache()
+    return pipe.decode_latent(shape_slat, tex_slat, res)[0]
 
 
 def handler(job):
     t0 = time.time()
     inp = job.get("input", {})
-    image_url = inp.get("image_url")
-    if not image_url:
+    urls = []
+    if inp.get("image_url"):
+        urls.append(inp["image_url"])
+    if inp.get("back_image_url"):
+        urls.append(inp["back_image_url"])
+    extra = inp.get("image_urls")
+    if isinstance(extra, list):
+        for u in extra:
+            if isinstance(u, str) and u.strip() and u not in urls:
+                urls.append(u)
+    urls = urls[:4]
+    if not urls:
         return {"error": "Missing required field: image_url"}
 
     job_id = inp.get("job_id") or job.get("id", f"job-{int(t0)}")
@@ -176,11 +289,15 @@ def handler(job):
     use_remesh = texture_size >= 2048
     seed = int(inp.get("seed", 42))
 
-    image = load_image(image_url)
+    images = [load_image(u) for u in urls]
+    print(f"[MESH100] job={job_id} views={len(images)} tex={texture_size} faces={decimation_target} remesh={use_remesh}", flush=True)
 
     pipe = get_pipeline()
     with torch.inference_mode():
-        mesh_out = pipe.run(image, seed=seed)[0]
+        if len(images) == 1:
+            mesh_out = pipe.run(images[0], seed=seed)[0]
+        else:
+            mesh_out = run_pipeline_multiview(pipe, images, seed=seed)
 
     results = {}
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -215,6 +332,7 @@ def handler(job):
         "elapsed_sec": round(time.time() - t0, 2),
         "texture_size": texture_size,
         "decimation_target": decimation_target,
+        "view_count": len(images),
         **results,
     }
 
