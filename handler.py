@@ -8,10 +8,12 @@ Optimizations:
 - Uploads directly to Cloudflare R2 (0 egress fee)
 """
 import io
+import json
 import os
 import sys
 import time
 import tempfile
+import threading
 from contextlib import contextmanager
 import boto3
 import numpy as np
@@ -81,40 +83,143 @@ torch.backends.cudnn.benchmark = True
 
 sys.path.insert(0, "/app/TRELLIS.2")
 
+_BOOT_T = time.time()
 _PIPELINE = None
 _S3_CLIENT = None
+
+# Revisions baked into the image (see Dockerfile). Pinned because BiRefNet runs remote code.
+DINO_REPO = "camenduru/dinov3-vitl16-pretrain-lvd1689m"
+DINO_REV = "3c276edd87d6f6e569ff0c4400e086807d0f3881"
+BIREFNET_REPO = "ZhengPeng7/BiRefNet"
+BIREFNET_REV = "ee8863f3d5a45cee9a24359528309b5b8b8ced06"
+HF_CACHE_ROOT = "/runpod-volume/huggingface-cache/hub"
+
+# One GPU, one user at a time: the boot warm-up and real jobs take turns on this lock.
+_GPU_LOCK = threading.RLock()
+_JOBS_WAITING = 0
+_WARM = {"state": "booting", "load_sec": None, "first_pass_sec": None, "model_source": None, "error": None}
+_TIMINGS = {}
+
+
+def _timed(name, fn):
+    def wrapper(*args, **kwargs):
+        t = time.time()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _TIMINGS[name] = round(_TIMINGS.get(name, 0) + time.time() - t, 2)
+    return wrapper
+
+
+def resolve_model_path(model_id: str) -> str:
+    """Use the RunPod cached model when it is complete, otherwise download from Hugging Face."""
+    root = os.path.join(HF_CACHE_ROOT, "models--" + model_id.replace("/", "--"))
+    snapshots = os.path.join(root, "snapshots")
+    try:
+        candidates = []
+        ref = os.path.join(root, "refs", "main")
+        if os.path.exists(ref):
+            with open(ref) as f:
+                candidates.append(f.read().strip())
+        if os.path.isdir(snapshots):
+            candidates += sorted(os.listdir(snapshots))
+        for rev in candidates:
+            path = os.path.join(snapshots, rev)
+            cfg = os.path.join(path, "pipeline.json")
+            if not rev or not os.path.exists(cfg):
+                continue
+            with open(cfg) as f:
+                files = [v for v in json.load(f)["args"]["models"].values() if v.startswith("ckpts/")]
+            if all(os.path.exists(os.path.join(path, v + ext)) for v in files for ext in (".json", ".safetensors")):
+                return path
+    except Exception as e:
+        print(f"[MESH100] cached model check failed: {e}", flush=True)
+    return model_id
 
 
 def get_pipeline():
     global _PIPELINE
-    if _PIPELINE is None:
+    with _GPU_LOCK:
+        if _PIPELINE is not None:
+            return _PIPELINE
+        t = time.time()
         from transformers import AutoModelForImageSegmentation
         try:
             from transformers import DINOv3ViTModel
             _orig_dino = DINOv3ViTModel.from_pretrained.__func__
+
             @classmethod
             def _patched_dino(cls, name, *args, **kwargs):
                 if name == "facebook/dinov3-vitl16-pretrain-lvd1689m" and not os.environ.get("HF_TOKEN"):
-                    name = "camenduru/dinov3-vitl16-pretrain-lvd1689m"
+                    name = DINO_REPO
+                    kwargs.setdefault("revision", DINO_REV)
                 return _orig_dino(cls, name, *args, **kwargs)
             DINOv3ViTModel.from_pretrained = _patched_dino
         except Exception as e:
             print(f"[MESH100] DINOv3 patch note: {e}", flush=True)
 
         _orig_seg = AutoModelForImageSegmentation.from_pretrained.__func__
+
         @classmethod
         def _patched_seg(cls, name, *args, **kwargs):
-            if name == "briaai/RMBG-2.0":
-                name = "ZhengPeng7/BiRefNet"
+            if name in ("briaai/RMBG-2.0", BIREFNET_REPO):
+                name = BIREFNET_REPO
+                kwargs.setdefault("revision", BIREFNET_REV)
+                kwargs.setdefault("code_revision", BIREFNET_REV)
             return _orig_seg(cls, name, *args, **kwargs)
         AutoModelForImageSegmentation.from_pretrained = _patched_seg
 
         from trellis2.pipelines import Trellis2ImageTo3DPipeline
 
         model_id = os.environ.get("TRELLIS_MODEL_ID", "microsoft/TRELLIS.2-4B")
-        _PIPELINE = Trellis2ImageTo3DPipeline.from_pretrained(model_id)
-        _PIPELINE.cuda()
-    return _PIPELINE
+        path = resolve_model_path(model_id)
+        _WARM["model_source"] = "runpod-cache" if path != model_id else "huggingface"
+        pipe = Trellis2ImageTo3DPipeline.from_pretrained(path)
+        pipe.cuda()
+        for name in ("preprocess_image", "sample_sparse_structure", "sample_shape_slat",
+                     "sample_shape_slat_cascade", "sample_tex_slat", "decode_latent"):
+            setattr(pipe, name, _timed(name, getattr(pipe, name)))
+        _PIPELINE = pipe
+        _WARM["load_sec"] = round(time.time() - t, 2)
+        print(f"[MESH100] model ready in {_WARM['load_sec']}s from {_WARM['model_source']}", flush=True)
+        return _PIPELINE
+
+
+def warm_up():
+    """Runs in the background from boot: load the model, then one throwaway pass so the
+    first-use GPU kernel setup is done before a customer job. A waiting job always goes first."""
+    try:
+        with _GPU_LOCK:
+            _WARM["state"] = "loading"
+            pipe = get_pipeline()
+            _WARM["state"] = "loaded"
+        with _GPU_LOCK:
+            if _JOBS_WAITING:
+                return
+            t = time.time()
+            sample_dir = "/app/TRELLIS.2/assets/example_image"
+            sample = Image.open(os.path.join(sample_dir, sorted(os.listdir(sample_dir))[0])).convert("RGBA")
+            flat = Image.new("RGBA", sample.size, (255, 255, 255, 255))
+            flat.alpha_composite(sample)
+            with torch.inference_mode():
+                mesh_to_glb(pipe.run(flat, seed=1)[0], 80000, 1024, False)
+            torch.cuda.empty_cache()
+            _WARM["first_pass_sec"] = round(time.time() - t, 2)
+            _WARM["state"] = "ready"
+            print(f"[MESH100] first pass done in {_WARM['first_pass_sec']}s", flush=True)
+    except Exception as e:
+        # Never fatal: the job path loads the model itself when needed.
+        _WARM["state"] = "error"
+        _WARM["error"] = str(e)[:300]
+        print(f"[MESH100] warm-up failed: {e}", flush=True)
+
+
+def worker_info() -> dict:
+    return {
+        **_WARM,
+        "gpu": torch.cuda.get_device_name() if torch.cuda.is_available() else None,
+        "uptime_sec": round(time.time() - _BOOT_T, 1),
+    }
 
 
 def get_s3():
@@ -264,9 +369,37 @@ def run_pipeline_multiview(pipe, images: list, seed: int = 42):
     return pipe.decode_latent(shape_slat, tex_slat, res)[0]
 
 
+def mesh_to_glb(mesh_out, decimation_target: int, texture_size: int, remesh: bool):
+    import o_voxel
+    return o_voxel.postprocess.to_glb(
+        vertices=mesh_out.vertices,
+        faces=mesh_out.faces,
+        attr_volume=mesh_out.attrs,
+        coords=mesh_out.coords,
+        attr_layout=mesh_out.layout,
+        voxel_size=mesh_out.voxel_size,
+        aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
+        decimation_target=decimation_target,
+        texture_size=texture_size,
+        remesh=remesh,
+    )
+
+
 def handler(job):
-    t0 = time.time()
+    global _JOBS_WAITING
     inp = job.get("input", {})
+    if inp.get("warmup"):
+        # Booting this worker already started warm_up(); return at once so the queue stays free.
+        return {"warmup": True, "worker": worker_info()}
+    _JOBS_WAITING += 1
+    try:
+        return generate(job, inp)
+    finally:
+        _JOBS_WAITING -= 1
+
+
+def generate(job, inp):
+    t0 = time.time()
     urls = []
     if inp.get("image_url"):
         urls.append(inp["image_url"])
@@ -292,29 +425,27 @@ def handler(job):
     images = [load_image(u) for u in urls]
     print(f"[MESH100] job={job_id} views={len(images)} tex={texture_size} faces={decimation_target} remesh={use_remesh}", flush=True)
 
-    pipe = get_pipeline()
-    with torch.inference_mode():
-        if len(images) == 1:
-            mesh_out = pipe.run(images[0], seed=seed)[0]
-        else:
-            mesh_out = run_pipeline_multiview(pipe, images, seed=seed)
+    worker = worker_info()
+    with _GPU_LOCK:
+        pipe = get_pipeline()
+        timings = {"wait_model": round(time.time() - t0, 2)}
+        _TIMINGS.clear()
+        t = time.time()
+        with torch.inference_mode():
+            if len(images) == 1:
+                mesh_out = pipe.run(images[0], seed=seed)[0]
+            else:
+                mesh_out = run_pipeline_multiview(pipe, images, seed=seed)
+        timings["generate"] = round(time.time() - t, 2)
+        timings.update(_TIMINGS)
+        t = time.time()
+        glb = mesh_to_glb(mesh_out, decimation_target, texture_size, use_remesh)
+        timings["to_glb"] = round(time.time() - t, 2)
 
+    t_save = time.time()
     results = {}
     with tempfile.TemporaryDirectory() as tmpdir:
         glb_path = os.path.join(tmpdir, f"{job_id}.glb")
-        import o_voxel
-        glb = o_voxel.postprocess.to_glb(
-            vertices=mesh_out.vertices,
-            faces=mesh_out.faces,
-            attr_volume=mesh_out.attrs,
-            coords=mesh_out.coords,
-            attr_layout=mesh_out.layout,
-            voxel_size=mesh_out.voxel_size,
-            aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
-            decimation_target=decimation_target,
-            texture_size=texture_size,
-            remesh=use_remesh,
-        )
         glb.export(glb_path)
         remove_floating_debris(glb_path)
 
@@ -327,8 +458,12 @@ def handler(job):
             tri.export(stl_path)
             results["stl_url"] = upload_to_r2(stl_path, f"outputs/{job_id}.stl", "model/stl")
 
+    timings["save_upload"] = round(time.time() - t_save, 2)
+    print(f"[MESH100] job={job_id} timings={timings}", flush=True)
     return {
         "job_id": job_id,
+        "timings": timings,
+        "worker": worker,
         "elapsed_sec": round(time.time() - t0, 2),
         "texture_size": texture_size,
         "decimation_target": decimation_target,
@@ -337,6 +472,8 @@ def handler(job):
     }
 
 
-# Start RunPod SDK immediately so worker registers with queue in <1s (lazy-loads model on first job)
-print("[MESH100] Worker booting and registering with RunPod queue...", flush=True)
-runpod.serverless.start({"handler": handler})
+if __name__ == "__main__":
+    # Register with the queue in <1s; the model loads in the background at the same time.
+    print("[MESH100] Worker booting and registering with RunPod queue...", flush=True)
+    threading.Thread(target=warm_up, daemon=True).start()
+    runpod.serverless.start({"handler": handler})
