@@ -137,6 +137,55 @@ def resolve_model_path(model_id: str) -> str:
     return model_id
 
 
+_RANDOM_INITS = ("uniform_", "normal_", "trunc_normal_", "xavier_uniform_", "xavier_normal_",
+                 "kaiming_uniform_", "kaiming_normal_")
+
+
+@contextmanager
+def skip_random_init():
+    """Weights are overwritten by the checkpoint, so filling billions of them with random
+    numbers first only burns paid GPU time."""
+    saved = {n: getattr(torch.nn.init, n) for n in _RANDOM_INITS}
+    try:
+        for n in _RANDOM_INITS:
+            setattr(torch.nn.init, n, lambda tensor, *args, **kwargs: tensor)
+        yield
+    finally:
+        for n, fn in saved.items():
+            setattr(torch.nn.init, n, fn)
+
+
+def fast_model_loader(trellis_models):
+    """trellis2.models.from_pretrained without the random init. A checkpoint that does not cover
+    every parameter goes through the original loader, because its extra weights need that init."""
+    original = trellis_models.from_pretrained
+
+    def load(path, **kwargs):
+        from safetensors.torch import load_file
+        t = time.time()
+        if not (os.path.exists(path + ".json") and os.path.exists(path + ".safetensors")):
+            parts = path.split("/")
+            # Same rule as the original: "<org>/<repo>/<file>"; raises for a missing local path.
+            from huggingface_hub import hf_hub_download
+            repo, name = "/".join(parts[:2]), "/".join(parts[2:])
+            files = [hf_hub_download(repo, name + ext) for ext in (".json", ".safetensors")]
+        else:
+            files = [path + ".json", path + ".safetensors"]
+        with open(files[0]) as f:
+            config = json.load(f)
+        with skip_random_init():
+            model = getattr(trellis_models, config["name"])(**config["args"], **kwargs)
+        built = time.time()
+        missing = model.load_state_dict(load_file(files[1]), strict=False).missing_keys
+        params = {n for n, _ in model.named_parameters()}
+        if params & set(missing):
+            print(f"[MESH100] {path}: incomplete checkpoint, using the original loader", flush=True)
+            return original(path, **kwargs)
+        _WARM.setdefault("models", {})[path.split("/")[-1]] = [round(built - t, 1), round(time.time() - built, 1)]
+        return model
+    return load
+
+
 def get_pipeline():
     global _PIPELINE
     with _GPU_LOCK:
@@ -169,13 +218,29 @@ def get_pipeline():
             return _orig_seg(cls, name, *args, **kwargs)
         AutoModelForImageSegmentation.from_pretrained = _patched_seg
 
+        from trellis2 import models as trellis_models
         from trellis2.pipelines import Trellis2ImageTo3DPipeline
+        _WARM["import_sec"] = round(time.time() - t, 2)
 
+        # The 1024 cascade never uses this 2.6GB model.
+        Trellis2ImageTo3DPipeline.model_names_to_load = [
+            n for n in Trellis2ImageTo3DPipeline.model_names_to_load if n != "tex_slat_flow_model_512"
+        ]
         model_id = os.environ.get("TRELLIS_MODEL_ID", "microsoft/TRELLIS.2-4B")
         path = resolve_model_path(model_id)
         _WARM["model_source"] = "runpod-cache" if path != model_id else "huggingface"
-        pipe = Trellis2ImageTo3DPipeline.from_pretrained(path)
+        original_loader = trellis_models.from_pretrained
+        trellis_models.from_pretrained = fast_model_loader(trellis_models)
+        try:
+            pipe = Trellis2ImageTo3DPipeline.from_pretrained(path)
+        finally:
+            trellis_models.from_pretrained = original_loader
+        # low_vram moves every model on and off the GPU at each step; a 48GB card holds them all.
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
+        pipe.low_vram = vram_gb < 40 or os.environ.get("LOW_VRAM") == "1"
+        t_gpu = time.time()
         pipe.cuda()
+        _WARM["to_gpu_sec"] = round(time.time() - t_gpu, 2)
         for name in ("preprocess_image", "sample_sparse_structure", "sample_shape_slat",
                      "sample_shape_slat_cascade", "sample_tex_slat", "decode_latent"):
             setattr(pipe, name, _timed(name, getattr(pipe, name)))
