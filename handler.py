@@ -7,6 +7,7 @@ Optimizations:
 - HD mode option (200k faces, 2048px PBR)
 - Uploads directly to Cloudflare R2 (0 egress fee)
 """
+import gc
 import importlib
 import io
 import json
@@ -296,10 +297,10 @@ def get_pipeline():
             pipe = Trellis2ImageTo3DPipeline.from_pretrained(path)
         finally:
             trellis_models.from_pretrained = original_loader
-        # low_vram moves every model on and off the GPU at each step. All of them take about 16GB
-        # and a job needs about 6GB more; make_mesh_safely() goes back to low_vram if that does not fit.
+        # low_vram moves every model on and off the GPU at each step. Together they use about 22GB
+        # and the mesh step needs more on top: a 24GB card ran out, so only 40GB+ keeps them there.
         vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
-        pipe.low_vram = vram_gb < 23 or os.environ.get("LOW_VRAM") == "1"
+        pipe.low_vram = vram_gb < 40 or os.environ.get("LOW_VRAM") == "1"
         t_gpu = time.time()
         pipe.cuda()
         _WARM["to_gpu_sec"] = round(time.time() - t_gpu, 2)
@@ -318,21 +319,38 @@ def make_mesh(pipe, images: list, seed: int):
     return run_pipeline_multiview(pipe, images, seed=seed)
 
 
-def make_mesh_safely(pipe, images: list, seed: int):
-    """If the GPU runs out of memory with every model loaded, go back to low-memory mode and retry."""
-    try:
-        return make_mesh(pipe, images, seed)
-    except torch.cuda.OutOfMemoryError:
-        if pipe.low_vram:
-            raise
-    print("[MESH100] out of GPU memory, retrying in low-memory mode", flush=True)
-    pipe.low_vram = True
-    _WARM["oom_fallback"] = True
-    for m in [*pipe.models.values(), pipe.image_cond_model, pipe.rembg_model]:
-        if m is not None:
-            m.cpu()
-    torch.cuda.empty_cache()
-    return make_mesh(pipe, images, seed)
+def is_out_of_memory(e: Exception) -> bool:
+    # CuMesh and nvdiffrast allocate outside torch and raise a plain RuntimeError.
+    return isinstance(e, torch.cuda.OutOfMemoryError) or "out of memory" in str(e).lower()
+
+
+def make_glb(pipe, images: list, seed: int, decimation_target: int, texture_size: int, remesh: bool, timings: dict):
+    """Image to GLB. If the GPU runs out of memory at any step, free everything and retry once
+    with models kept off the GPU between steps."""
+    for attempt in (1, 2):
+        try:
+            t = time.time()
+            with torch.inference_mode():
+                mesh_out = make_mesh(pipe, images, seed)
+            timings["generate"] = round(time.time() - t, 2)
+            # The mesh step allocates outside torch, so give torch's unused memory back first.
+            torch.cuda.empty_cache()
+            t = time.time()
+            glb = mesh_to_glb(mesh_out, decimation_target, texture_size, remesh)
+            timings["to_glb"] = round(time.time() - t, 2)
+            return glb
+        except Exception as e:
+            if attempt == 2 or not is_out_of_memory(e):
+                raise
+        print("[MESH100] out of GPU memory, retrying in low-memory mode", flush=True)
+        _WARM["oom_fallback"] = _WARM.get("oom_fallback", 0) + 1
+        mesh_out = None
+        pipe.low_vram = True
+        for m in [*pipe.models.values(), pipe.image_cond_model, pipe.rembg_model]:
+            if m is not None:
+                m.cpu()
+        gc.collect()
+        torch.cuda.empty_cache()
 
 
 def warm_up():
@@ -591,14 +609,8 @@ def generate(job, inp):
         _TIMINGS.clear()
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
-        t = time.time()
-        with torch.inference_mode():
-            mesh_out = make_mesh_safely(pipe, images, seed)
-        timings["generate"] = round(time.time() - t, 2)
+        glb = make_glb(pipe, images, seed, decimation_target, texture_size, use_remesh, timings)
         timings.update(_TIMINGS)
-        t = time.time()
-        glb = mesh_to_glb(mesh_out, decimation_target, texture_size, use_remesh)
-        timings["to_glb"] = round(time.time() - t, 2)
         worker = {**worker_info(), "low_vram": getattr(pipe, "low_vram", None)}
 
     t_save = time.time()
