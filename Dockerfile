@@ -75,6 +75,11 @@ RUN python -c "import sys, importlib.util; sys.path.insert(0,'/app/TRELLIS.2'); 
 ENV HF_HOME=/app/hf
 RUN python3 -c "from huggingface_hub import hf_hub_download as d; [d('microsoft/TRELLIS-image-large', 'ckpts/ss_dec_conv3d_16l8_fp16'+e) for e in ('.json','.safetensors')]; from transformers import DINOv3ViTModel, AutoModelForImageSegmentation as A; DINOv3ViTModel.from_pretrained('camenduru/dinov3-vitl16-pretrain-lvd1689m', revision='3c276edd87d6f6e569ff0c4400e086807d0f3881'); r='ee8863f3d5a45cee9a24359528309b5b8b8ced06'; A.from_pretrained('ZhengPeng7/BiRefNet', trust_remote_code=True, revision=r, code_revision=r); print('[build] helper models OK')"
 
+# GPU kernel tuning measured on our own workers (handler.py {"diag": true}). Without it every
+# fresh worker spends 65-80 paid seconds re-measuring. It affects speed only, not results.
+ENV FLEX_GEMM_AUTOTUNE_CACHE_PATH=/app/autotune_cache.json
+COPY autotune_cache.json /app/autotune_cache.json
+
 COPY handler.py /app/handler.py
 
 # Verify runtime python & handler imports at build time (fast cached layer)

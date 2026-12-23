@@ -7,9 +7,11 @@ Optimizations:
 - HD mode option (200k faces, 2048px PBR)
 - Uploads directly to Cloudflare R2 (0 egress fee)
 """
+import importlib
 import io
 import json
 import os
+import re
 import sys
 import time
 import tempfile
@@ -137,6 +139,64 @@ def resolve_model_path(model_id: str) -> str:
     return model_id
 
 
+class NearestSizeCache(dict):
+    """FlexGEMM re-runs its speed tuning for each new object size, and one kernel keys on the exact
+    voxel count, so it re-tuned on every job. Tuning only affects speed, never the result, so reuse
+    the answer measured at the nearest size (at most two powers of two away)."""
+
+    @staticmethod
+    def _split(key):
+        m = re.match(r"\((?:2\^)?(\d+), (.*)", key)
+        if not m:
+            return None
+        size, rest = int(m.group(1)), m.group(2)
+        exact = re.match(r"(\d{5,}), (.*)", rest)
+        return (size, int(exact.group(1)), exact.group(2)) if exact else (size, 0, rest)
+
+    def _nearest(self, key):
+        want = self._split(key)
+        if want is None:
+            return None
+        best = None
+        for other in self.keys():
+            have = self._split(other)
+            if have is None or have[2] != want[2] or bool(have[1]) != bool(want[1]):
+                continue
+            step = abs(have[0] - want[0])
+            if step <= 2 and (best is None or (step, abs(have[1] - want[1])) < best[0]):
+                best = ((step, abs(have[1] - want[1])), other)
+        return best and best[1]
+
+    def __contains__(self, key):
+        return dict.__contains__(self, key) or self._nearest(key) is not None
+
+    def __missing__(self, key):
+        near = self._nearest(key)
+        if near is None:
+            raise KeyError(key)
+        return dict.__getitem__(self, near)
+
+
+def reuse_kernel_tuning():
+    """The results shipped in the image are loaded by flex_gemm on import (Dockerfile sets the path)."""
+    try:
+        import flex_gemm
+        from flex_gemm.utils import autotuner
+        count = 0
+
+        def wrap(module_name):
+            nonlocal count
+            for attr in vars(importlib.import_module(module_name)).values():
+                if isinstance(attr, (autotuner.PersistentCacheAutoTuner, autotuner.TritonPersistentCacheAutotuner)):
+                    if not isinstance(attr.cache, NearestSizeCache):
+                        attr.cache = NearestSizeCache(attr.cache)
+                        count += len(attr.cache)
+        autotuner.walk_package("flex_gemm", wrap)
+        _WARM["tuned_kernels"] = count
+    except Exception as e:
+        print(f"[MESH100] kernel tuning reuse skipped: {e}", flush=True)
+
+
 _RANDOM_INITS = ("uniform_", "normal_", "trunc_normal_", "xavier_uniform_", "xavier_normal_",
                  "kaiming_uniform_", "kaiming_normal_")
 
@@ -220,6 +280,7 @@ def get_pipeline():
 
         from trellis2 import models as trellis_models
         from trellis2.pipelines import Trellis2ImageTo3DPipeline
+        reuse_kernel_tuning()
         _WARM["import_sec"] = round(time.time() - t, 2)
 
         # The 1024 cascade never uses this 2.6GB model.
@@ -235,9 +296,10 @@ def get_pipeline():
             pipe = Trellis2ImageTo3DPipeline.from_pretrained(path)
         finally:
             trellis_models.from_pretrained = original_loader
-        # low_vram moves every model on and off the GPU at each step; a 48GB card holds them all.
+        # low_vram moves every model on and off the GPU at each step. Keeping them all there peaks at
+        # 48.2GB, which fits an RTX 6000 Ada (51.5GB) but not an A40 (48.3GB).
         vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
-        pipe.low_vram = vram_gb < 40 or os.environ.get("LOW_VRAM") == "1"
+        pipe.low_vram = vram_gb < 50 or os.environ.get("LOW_VRAM") == "1"
         t_gpu = time.time()
         pipe.cuda()
         _WARM["to_gpu_sec"] = round(time.time() - t_gpu, 2)
@@ -248,6 +310,29 @@ def get_pipeline():
         _WARM["load_sec"] = round(time.time() - t, 2)
         print(f"[MESH100] model ready in {_WARM['load_sec']}s from {_WARM['model_source']}", flush=True)
         return _PIPELINE
+
+
+def make_mesh(pipe, images: list, seed: int):
+    if len(images) == 1:
+        return pipe.run(images[0], seed=seed)[0]
+    return run_pipeline_multiview(pipe, images, seed=seed)
+
+
+def make_mesh_safely(pipe, images: list, seed: int):
+    """If the GPU runs out of memory with every model loaded, go back to low-memory mode and retry."""
+    try:
+        return make_mesh(pipe, images, seed)
+    except torch.cuda.OutOfMemoryError:
+        if pipe.low_vram:
+            raise
+    print("[MESH100] out of GPU memory, retrying in low-memory mode", flush=True)
+    pipe.low_vram = True
+    _WARM["oom_fallback"] = True
+    for m in [*pipe.models.values(), pipe.image_cond_model, pipe.rembg_model]:
+        if m is not None:
+            m.cpu()
+    torch.cuda.empty_cache()
+    return make_mesh(pipe, images, seed)
 
 
 def warm_up():
@@ -460,7 +545,7 @@ def handler(job):
     if inp.get("diag"):
         # GPU kernel tuning results measured on this worker, to bake into the image.
         with _GPU_LOCK:
-            path = os.path.expanduser("~/.flex_gemm/autotune_cache.json")
+            path = os.environ.get("FLEX_GEMM_AUTOTUNE_CACHE_PATH") or os.path.expanduser("~/.flex_gemm/autotune_cache.json")
             tuned = None
             if os.path.exists(path):
                 with open(path) as f:
@@ -500,22 +585,21 @@ def generate(job, inp):
     images = [load_image(u) for u in urls]
     print(f"[MESH100] job={job_id} views={len(images)} tex={texture_size} faces={decimation_target} remesh={use_remesh}", flush=True)
 
-    worker = worker_info()
     with _GPU_LOCK:
         pipe = get_pipeline()
         timings = {"wait_model": round(time.time() - t0, 2)}
         _TIMINGS.clear()
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
         t = time.time()
         with torch.inference_mode():
-            if len(images) == 1:
-                mesh_out = pipe.run(images[0], seed=seed)[0]
-            else:
-                mesh_out = run_pipeline_multiview(pipe, images, seed=seed)
+            mesh_out = make_mesh_safely(pipe, images, seed)
         timings["generate"] = round(time.time() - t, 2)
         timings.update(_TIMINGS)
         t = time.time()
         glb = mesh_to_glb(mesh_out, decimation_target, texture_size, use_remesh)
         timings["to_glb"] = round(time.time() - t, 2)
+        worker = {**worker_info(), "low_vram": getattr(pipe, "low_vram", None)}
 
     t_save = time.time()
     results = {}
