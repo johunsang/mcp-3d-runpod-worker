@@ -219,6 +219,7 @@ def worker_info() -> dict:
         **_WARM,
         "gpu": torch.cuda.get_device_name() if torch.cuda.is_available() else None,
         "uptime_sec": round(time.time() - _BOOT_T, 1),
+        "peak_gb": round(torch.cuda.max_memory_allocated() / 1e9, 1) if torch.cuda.is_available() else None,
     }
 
 
@@ -391,6 +392,15 @@ def handler(job):
     if inp.get("warmup"):
         # Booting this worker already started warm_up(); return at once so the queue stays free.
         return {"warmup": True, "worker": worker_info()}
+    if inp.get("diag"):
+        # GPU kernel tuning results measured on this worker, to bake into the image.
+        with _GPU_LOCK:
+            path = os.path.expanduser("~/.flex_gemm/autotune_cache.json")
+            tuned = None
+            if os.path.exists(path):
+                with open(path) as f:
+                    tuned = json.load(f)
+            return {"worker": worker_info(), "autotune": tuned}
     _JOBS_WAITING += 1
     try:
         return generate(job, inp)
