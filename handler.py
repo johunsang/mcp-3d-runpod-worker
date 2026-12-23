@@ -296,10 +296,10 @@ def get_pipeline():
             pipe = Trellis2ImageTo3DPipeline.from_pretrained(path)
         finally:
             trellis_models.from_pretrained = original_loader
-        # low_vram moves every model on and off the GPU at each step. Keeping them all there peaks at
-        # 48.2GB, which fits an RTX 6000 Ada (51.5GB) but not an A40 (48.3GB).
+        # low_vram moves every model on and off the GPU at each step. All of them take about 16GB
+        # and a job needs about 6GB more; make_mesh_safely() goes back to low_vram if that does not fit.
         vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
-        pipe.low_vram = vram_gb < 50 or os.environ.get("LOW_VRAM") == "1"
+        pipe.low_vram = vram_gb < 23 or os.environ.get("LOW_VRAM") == "1"
         t_gpu = time.time()
         pipe.cuda()
         _WARM["to_gpu_sec"] = round(time.time() - t_gpu, 2)
