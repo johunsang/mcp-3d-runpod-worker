@@ -110,9 +110,14 @@ _STAGE = {"name": None}
 
 # Working sizes, largest first. A shape that does not fit in GPU memory is redone at the next size.
 SIZES = (1024, 768, 512)
-_SIZE = {"limit": SIZES[0], "used": None, "tokens": None}
-# Optional: go straight to a smaller size when a shape has more tokens than this. 0 means off.
-MAX_SHAPE_TOKENS = int(os.environ.get("MAX_SHAPE_TOKENS", "0"))
+_SIZE = {"limit": SIZES[0], "used": None, "tokens": None, "max_tokens": 0}
+# Shapes with more tokens than this start at a slightly smaller size instead of failing first.
+# Measured on 24GB at 2K: 26,063 tokens fit, 30,443 did not. 1K skips the remesh and fits 34,497.
+# 0 in the environment means no limit.
+TOKENS_PER_GB = {True: 28000 / 24, False: 36000 / 24}  # keyed by remesh
+MAX_SHAPE_TOKENS = os.environ.get("MAX_SHAPE_TOKENS")
+# RunPod kills a job at 600s without saying where it was. Give up before that, and say so.
+JOB_LIMIT_SEC = 480
 ROWS = 1 << 20
 
 
@@ -340,7 +345,7 @@ def sample_shape_cascade(self, lr_cond, cond, flow_model_lr, flow_model, lr_reso
             fine[:, :1],
             ((fine[:, 1:] + 0.5) / lr_resolution * (size // 16)).int(),
         ], dim=1).unique(dim=0)
-        if not MAX_SHAPE_TOKENS or at.shape[0] <= MAX_SHAPE_TOKENS or size <= SIZES[-1]:
+        if not _SIZE["max_tokens"] or at.shape[0] <= _SIZE["max_tokens"] or size <= SIZES[-1]:
             break
         size -= 128
     _SIZE.update(used=size, tokens=at.shape[0])
@@ -465,11 +470,18 @@ def recover_gpu(pipe) -> bool:
     return False
 
 
+def max_tokens(remesh: bool) -> int:
+    if MAX_SHAPE_TOKENS:
+        return int(MAX_SHAPE_TOKENS)
+    return int(torch.cuda.get_device_properties(0).total_memory / 2**30 * TOKENS_PER_GB[remesh])
+
+
 def make_glb(pipe, images: list, seed: int, decimation_target: int, texture_size: int, remesh: bool,
              timings: dict, attempts: list):
     """Image to GLB. If the GPU runs out of memory, redo it at the next smaller size: the same size
     would only fail again. Each failed try is added to attempts."""
     started = time.time()
+    _SIZE["max_tokens"] = max_tokens(remesh)
     for size in SIZES:
         _SIZE.update(limit=size, used=None, tokens=None)
         try:
@@ -715,12 +727,28 @@ def handler(job):
                     tuned = json.load(f)
             return {"worker": worker_info(), "autotune": tuned}
     _JOBS_WAITING += 1
-    attempts = []
+    attempts, done = [], {}
+
+    def work():
+        try:
+            done["result"] = generate(job, inp, attempts)
+        except BaseException as e:
+            done["error"] = e
     try:
-        return generate(job, inp, attempts)
-    except OutOfGpuMemory as e:
-        # A fresh worker, so that the next job does not inherit a full GPU.
-        return {"error": str(e) + " " + json.dumps(attempts), "refresh_worker": True}
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        thread.join(JOB_LIMIT_SEC)
+        if thread.is_alive():
+            now = {"stage": _STAGE["name"], "size": _SIZE["used"], "tokens": _SIZE["tokens"], "timings": dict(_TIMINGS)}
+            print(f"[MESH100] job limit reached: {now} {attempts}", flush=True)
+            return {"error": "생성 시간이 너무 오래 걸려 중단했습니다. 더 단순한 이미지로 다시 시도해 주세요. "
+                    + json.dumps([*attempts, now]), "refresh_worker": True}
+        if isinstance(done.get("error"), OutOfGpuMemory):
+            # A fresh worker, so that the next job does not inherit a full GPU.
+            return {"error": str(done["error"]) + " " + json.dumps(attempts), "refresh_worker": True}
+        if "error" in done:
+            raise done["error"]
+        return done["result"]
     finally:
         _JOBS_WAITING -= 1
 
@@ -758,6 +786,7 @@ def generate(job, inp, attempts):
         _TIMINGS.clear()
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
+        torch.cuda.empty_cache()
         free_at_start = gpu_free_gb()
         _STAGE["name"] = None
         glb = make_glb(pipe, images, seed, decimation_target, texture_size, use_remesh, timings, attempts)
