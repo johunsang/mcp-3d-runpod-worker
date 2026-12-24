@@ -113,9 +113,10 @@ _STAGE = {"name": None}
 SIZES = (1024, 768)
 _SIZE = {"limit": SIZES[0], "used": None, "tokens": None, "max_tokens": 0}
 # Shapes with more tokens than this start at a slightly smaller size instead of failing first.
-# Measured on 24GB at 2K: 26,063 tokens fit, 30,443 did not. 1K skips the remesh and fits 34,497.
+# Measured on an RTX 4090 (23.5 GiB). 2K: 21,800 always fit, 25,498 and 25,663 ran out in the mesh
+# step (one shape of 26,063 did fit). 1K skips the remesh and fits 32,360.
 # 0 in the environment means no limit.
-TOKENS_PER_GB = {True: 28000 / 24, False: 36000 / 24}  # keyed by remesh
+TOKENS_PER_GB = {True: 25000 / 23.5, False: 35000 / 23.5}  # keyed by remesh
 MAX_SHAPE_TOKENS = os.environ.get("MAX_SHAPE_TOKENS")
 # RunPod kills a job at 600s without saying where it was. Give up before that, and say so.
 JOB_LIMIT_SEC = 480
