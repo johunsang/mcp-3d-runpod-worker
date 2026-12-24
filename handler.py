@@ -109,7 +109,8 @@ _TIMINGS = {}
 _STAGE = {"name": None}
 
 # Working sizes, largest first. A shape that does not fit in GPU memory is redone at the next size.
-SIZES = (1024, 768, 512)
+# One that is too big even for the smallest is refused before the expensive steps.
+SIZES = (1024, 768)
 _SIZE = {"limit": SIZES[0], "used": None, "tokens": None, "max_tokens": 0}
 # Shapes with more tokens than this start at a slightly smaller size instead of failing first.
 # Measured on 24GB at 2K: 26,063 tokens fit, 30,443 did not. 1K skips the remesh and fits 34,497.
@@ -267,6 +268,10 @@ def fast_model_loader(trellis_models):
     return load
 
 
+class TooComplex(RuntimeError):
+    pass
+
+
 def lighter_decoder():
     """Same numbers, less memory: do the decoder's full-precision steps a block of rows at a time."""
     from trellis2.models.sc_vaes.sparse_unet_vae import SparseUnetVaeDecoder
@@ -345,8 +350,11 @@ def sample_shape_cascade(self, lr_cond, cond, flow_model_lr, flow_model, lr_reso
             fine[:, :1],
             ((fine[:, 1:] + 0.5) / lr_resolution * (size // 16)).int(),
         ], dim=1).unique(dim=0)
-        if not _SIZE["max_tokens"] or at.shape[0] <= _SIZE["max_tokens"] or size <= SIZES[-1]:
+        if not _SIZE["max_tokens"] or at.shape[0] <= _SIZE["max_tokens"]:
             break
+        if size <= SIZES[-1]:
+            _SIZE.update(used=size, tokens=at.shape[0])
+            raise TooComplex("too many shape tokens")
         size -= 128
     _SIZE.update(used=size, tokens=at.shape[0])
     print(f"[MESH100] shape tokens={at.shape[0]} size={size}", flush=True)
@@ -443,6 +451,10 @@ def is_out_of_memory(e: Exception) -> bool:
     return isinstance(e, torch.cuda.OutOfMemoryError) or "out of memory" in str(e).lower()
 
 
+TOO_COMPLEX = ("이 이미지는 모양이 너무 복잡해 만들 수 없습니다. 같은 이미지로 다시 시도해도 결과는 같습니다. "
+               "더 단순한 이미지를 사용해 주세요. (This image is too complex to build. Please use a simpler one.)")
+
+
 class OutOfGpuMemory(RuntimeError):
     pass
 
@@ -483,6 +495,8 @@ def make_glb(pipe, images: list, seed: int, decimation_target: int, texture_size
     started = time.time()
     _SIZE["max_tokens"] = max_tokens(remesh)
     for size in SIZES:
+        if attempts and size >= attempts[-1]["size"]:
+            continue
         _SIZE.update(limit=size, used=None, tokens=None)
         try:
             t = time.time()
@@ -507,7 +521,7 @@ def make_glb(pipe, images: list, seed: int, decimation_target: int, texture_size
         # Stop early enough to report the failure before RunPod's 600s limit.
         if not recover_gpu(pipe) or time.time() - started > 400:
             break
-    raise OutOfGpuMemory("이 이미지는 모양이 너무 복잡해 GPU 메모리가 부족했습니다. 더 단순한 이미지로 다시 시도해 주세요.")
+    raise OutOfGpuMemory(TOO_COMPLEX)
 
 
 def warm_up():
@@ -743,6 +757,10 @@ def handler(job):
             print(f"[MESH100] job limit reached: {now} {attempts}", flush=True)
             return {"error": "생성 시간이 너무 오래 걸려 중단했습니다. 더 단순한 이미지로 다시 시도해 주세요. "
                     + json.dumps([*attempts, now]), "refresh_worker": True}
+        if isinstance(done.get("error"), TooComplex):
+            now = {"refused": True, "size": _SIZE["used"], "tokens": _SIZE["tokens"], "timings": dict(_TIMINGS)}
+            print(f"[MESH100] refused, too complex: {now}", flush=True)
+            return {"error": f"{TOO_COMPLEX} {json.dumps([*attempts, now])}"}
         if isinstance(done.get("error"), OutOfGpuMemory):
             # A fresh worker, so that the next job does not inherit a full GPU.
             return {"error": str(done["error"]) + " " + json.dumps(attempts), "refresh_worker": True}
