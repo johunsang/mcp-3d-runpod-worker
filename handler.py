@@ -18,6 +18,10 @@ import time
 import tempfile
 import threading
 from contextlib import contextmanager
+
+# Must be set before torch loads. Without it large shapes failed with gigabytes reserved but split up.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import boto3
 import numpy as np
 import requests
@@ -102,13 +106,24 @@ _GPU_LOCK = threading.RLock()
 _JOBS_WAITING = 0
 _WARM = {"state": "booting", "load_sec": None, "first_pass_sec": None, "model_source": None, "error": None}
 _TIMINGS = {}
+_STAGE = {"name": None}
+
+# Working sizes, largest first. A shape that does not fit in GPU memory is redone at the next size.
+SIZES = (1024, 768, 512)
+_SIZE = {"limit": SIZES[0], "used": None, "tokens": None}
+# Optional: go straight to a smaller size when a shape has more tokens than this. 0 means off.
+MAX_SHAPE_TOKENS = int(os.environ.get("MAX_SHAPE_TOKENS", "0"))
+ROWS = 1 << 20
 
 
 def _timed(name, fn):
     def wrapper(*args, **kwargs):
         t = time.time()
+        outer, _STAGE["name"] = _STAGE["name"], name
         try:
-            return fn(*args, **kwargs)
+            result = fn(*args, **kwargs)
+            _STAGE["name"] = outer  # left as is on an error, so the failing step can be reported
+            return result
         finally:
             _TIMINGS[name] = round(_TIMINGS.get(name, 0) + time.time() - t, 2)
     return wrapper
@@ -247,6 +262,101 @@ def fast_model_loader(trellis_models):
     return load
 
 
+def lighter_decoder():
+    """Same numbers, less memory: do the decoder's full-precision steps a block of rows at a time."""
+    from trellis2.models.sc_vaes.sparse_unet_vae import SparseUnetVaeDecoder
+    from trellis2.modules.norm import LayerNorm32
+    norm_forward = LayerNorm32.forward
+
+    def by_rows(self, x):
+        if torch.is_grad_enabled() or x.dim() != 2 or x.shape[0] <= ROWS:
+            return norm_forward(self, x)
+        out = torch.empty_like(x)
+        for i in range(0, x.shape[0], ROWS):
+            out[i:i + ROWS] = norm_forward(self, x[i:i + ROWS])
+        return out
+    LayerNorm32.forward = by_rows
+
+    decoder_forward = SparseUnetVaeDecoder.forward
+
+    def decode(self, x, guide_subs=None, return_subs=False):
+        if self.training or torch.is_grad_enabled():
+            return decoder_forward(self, x, guide_subs=guide_subs, return_subs=return_subs)
+        assert guide_subs is None or not self.pred_subdiv
+        assert not return_subs or self.pred_subdiv
+        h = self.from_latent(x).type(self.dtype)
+        subs = []
+        for i, blocks in enumerate(self.blocks):
+            for j, block in enumerate(blocks):
+                if i == len(self.blocks) - 1 or j < len(blocks) - 1:
+                    h = block(h)
+                elif self.pred_subdiv:
+                    h, sub = block(h)
+                    subs.append(sub)
+                else:
+                    h = block(h, subdiv=guide_subs[i] if guide_subs is not None else None)
+        last = self.output_layer
+        out = torch.cat([
+            torch.nn.functional.linear(
+                torch.nn.functional.layer_norm(f.type(x.dtype), f.shape[-1:]), last.weight, last.bias)
+            for f in h.feats.split(ROWS)
+        ])
+        h = h.replace(out)
+        return (h, subs) if return_subs else h
+    SparseUnetVaeDecoder.forward = decode
+
+
+def sample_shape_cascade(self, lr_cond, cond, flow_model_lr, flow_model, lr_resolution, resolution, coords,
+                         sampler_params={}, max_num_tokens=49152):
+    """TRELLIS.2's own cascade, except that the final size can go below 1024 (see SIZES)."""
+    from trellis2.modules.sparse import SparseTensor
+    params = {**self.shape_slat_sampler_params, **sampler_params}
+    std = torch.tensor(self.shape_slat_normalization["std"])[None].to(self.device)
+    mean = torch.tensor(self.shape_slat_normalization["mean"])[None].to(self.device)
+
+    def sample(model, model_cond, at):
+        noise = SparseTensor(feats=torch.randn(at.shape[0], model.in_channels).to(self.device), coords=at)
+        if self.low_vram:
+            model.to(self.device)
+        slat = self.shape_slat_sampler.sample(
+            model, noise, **model_cond, **params, verbose=True, tqdm_desc="Sampling shape SLat").samples
+        if self.low_vram:
+            model.cpu()
+        return slat * std + mean
+
+    slat = sample(flow_model_lr, lr_cond, coords)
+    decoder = self.models["shape_slat_decoder"]
+    if self.low_vram:
+        decoder.to(self.device)
+        decoder.low_vram = True
+    fine = decoder.upsample(slat, upsample_times=4)
+    if self.low_vram:
+        decoder.cpu()
+        decoder.low_vram = False
+
+    size = min(resolution, _SIZE["limit"])
+    while True:
+        at = torch.cat([
+            fine[:, :1],
+            ((fine[:, 1:] + 0.5) / lr_resolution * (size // 16)).int(),
+        ], dim=1).unique(dim=0)
+        if not MAX_SHAPE_TOKENS or at.shape[0] <= MAX_SHAPE_TOKENS or size <= SIZES[-1]:
+            break
+        size -= 128
+    _SIZE.update(used=size, tokens=at.shape[0])
+    print(f"[MESH100] shape tokens={at.shape[0]} size={size}", flush=True)
+    return sample(flow_model, cond, at), size
+
+
+def then_free_cache(fn):
+    # The mesh library allocates outside torch, so hand torch's unused memory back to the GPU.
+    def wrapper(*args, **kwargs):
+        result = fn(*args, **kwargs)
+        torch.cuda.empty_cache()
+        return result
+    return wrapper
+
+
 def get_pipeline():
     global _PIPELINE
     with _GPU_LOCK:
@@ -282,6 +392,7 @@ def get_pipeline():
         from trellis2 import models as trellis_models
         from trellis2.pipelines import Trellis2ImageTo3DPipeline
         reuse_kernel_tuning()
+        lighter_decoder()
         _WARM["import_sec"] = round(time.time() - t, 2)
 
         # The 1024 cascade never uses this 2.6GB model.
@@ -304,8 +415,11 @@ def get_pipeline():
         t_gpu = time.time()
         pipe.cuda()
         _WARM["to_gpu_sec"] = round(time.time() - t_gpu, 2)
+        pipe.sample_shape_slat_cascade = sample_shape_cascade.__get__(pipe)
+        pipe.decode_tex_slat = then_free_cache(pipe.decode_tex_slat)
         for name in ("preprocess_image", "sample_sparse_structure", "sample_shape_slat",
-                     "sample_shape_slat_cascade", "sample_tex_slat", "decode_latent"):
+                     "sample_shape_slat_cascade", "sample_tex_slat", "decode_shape_slat",
+                     "decode_tex_slat", "decode_latent"):
             setattr(pipe, name, _timed(name, getattr(pipe, name)))
         _PIPELINE = pipe
         _WARM["load_sec"] = round(time.time() - t, 2)
@@ -324,33 +438,64 @@ def is_out_of_memory(e: Exception) -> bool:
     return isinstance(e, torch.cuda.OutOfMemoryError) or "out of memory" in str(e).lower()
 
 
-def make_glb(pipe, images: list, seed: int, decimation_target: int, texture_size: int, remesh: bool, timings: dict):
-    """Image to GLB. If the GPU runs out of memory at any step, free everything and retry once
-    with models kept off the GPU between steps."""
-    for attempt in (1, 2):
+class OutOfGpuMemory(RuntimeError):
+    pass
+
+
+def gpu_free_gb():
+    return round(torch.cuda.mem_get_info()[0] / 1e9, 1)
+
+
+def recover_gpu(pipe) -> bool:
+    """Free everything after running out of memory. False means this process cannot be trusted any more."""
+    pipe.low_vram = True
+    for _ in range(3):
+        # A failed allocation outside torch is reported again by the next torch call. Absorb it here.
+        try:
+            for m in [*pipe.models.values(), pipe.image_cond_model, pipe.rembg_model]:
+                if m is not None:
+                    m.cpu()
+            gc.collect()
+            torch.cuda.empty_cache()
+            torch.zeros(1, device="cuda").add_(1).item()
+            free, total = torch.cuda.mem_get_info()
+            return total - free < 3e9
+        except Exception as e:
+            print(f"[MESH100] clearing GPU error: {str(e)[:120]}", flush=True)
+    return False
+
+
+def make_glb(pipe, images: list, seed: int, decimation_target: int, texture_size: int, remesh: bool,
+             timings: dict, attempts: list):
+    """Image to GLB. If the GPU runs out of memory, redo it at the next smaller size: the same size
+    would only fail again. Each failed try is added to attempts."""
+    started = time.time()
+    for size in SIZES:
+        _SIZE.update(limit=size, used=None, tokens=None)
         try:
             t = time.time()
             with torch.inference_mode():
                 mesh_out = make_mesh(pipe, images, seed)
             timings["generate"] = round(time.time() - t, 2)
-            # The mesh step allocates outside torch, so give torch's unused memory back first.
             torch.cuda.empty_cache()
             t = time.time()
+            _STAGE["name"] = "to_glb"
             glb = mesh_to_glb(mesh_out, decimation_target, texture_size, remesh)
             timings["to_glb"] = round(time.time() - t, 2)
             return glb
         except Exception as e:
-            if attempt == 2 or not is_out_of_memory(e):
+            if not is_out_of_memory(e):
                 raise
-        print("[MESH100] out of GPU memory, retrying in low-memory mode", flush=True)
+            attempts.append({"size": _SIZE["used"] or size, "tokens": _SIZE["tokens"], "stage": _STAGE["name"],
+                             "sec": round(time.time() - t, 1), "error": str(e)[:200]})
+        print(f"[MESH100] out of GPU memory: {attempts[-1]}", flush=True)
         _WARM["oom_fallback"] = _WARM.get("oom_fallback", 0) + 1
         mesh_out = None
-        pipe.low_vram = True
-        for m in [*pipe.models.values(), pipe.image_cond_model, pipe.rembg_model]:
-            if m is not None:
-                m.cpu()
-        gc.collect()
-        torch.cuda.empty_cache()
+        _STAGE["name"] = None
+        # Stop early enough to report the failure before RunPod's 600s limit.
+        if not recover_gpu(pipe) or time.time() - started > 400:
+            break
+    raise OutOfGpuMemory("이 이미지는 모양이 너무 복잡해 GPU 메모리가 부족했습니다. 더 단순한 이미지로 다시 시도해 주세요.")
 
 
 def warm_up():
@@ -570,13 +715,17 @@ def handler(job):
                     tuned = json.load(f)
             return {"worker": worker_info(), "autotune": tuned}
     _JOBS_WAITING += 1
+    attempts = []
     try:
-        return generate(job, inp)
+        return generate(job, inp, attempts)
+    except OutOfGpuMemory as e:
+        # A fresh worker, so that the next job does not inherit a full GPU.
+        return {"error": str(e) + " " + json.dumps(attempts), "refresh_worker": True}
     finally:
         _JOBS_WAITING -= 1
 
 
-def generate(job, inp):
+def generate(job, inp, attempts):
     t0 = time.time()
     urls = []
     if inp.get("image_url"):
@@ -609,9 +758,12 @@ def generate(job, inp):
         _TIMINGS.clear()
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
-        glb = make_glb(pipe, images, seed, decimation_target, texture_size, use_remesh, timings)
+        free_at_start = gpu_free_gb()
+        _STAGE["name"] = None
+        glb = make_glb(pipe, images, seed, decimation_target, texture_size, use_remesh, timings, attempts)
         timings.update(_TIMINGS)
-        worker = {**worker_info(), "low_vram": getattr(pipe, "low_vram", None)}
+        worker = {**worker_info(), "low_vram": getattr(pipe, "low_vram", None), "free_gb_at_start": free_at_start,
+                  "shape_size": _SIZE["used"], "shape_tokens": _SIZE["tokens"], "attempts": attempts}
 
     t_save = time.time()
     results = {}
